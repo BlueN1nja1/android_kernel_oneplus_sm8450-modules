@@ -2689,6 +2689,13 @@ static long process_accept_req(struct file *filp, unsigned int cmd,
 		 */
 		if (ret && OBJECT_COUNTS_NUM_OO(user_args.counts))
 			goto out;
+
+		user_args.has_resp = 0;
+		if (copy_to_user((void __user *)arg, &user_args,
+			sizeof(struct smcinvoke_accept))) {
+			ret = -EFAULT;
+		goto out;
+			}
 	}
 start_waiting_for_requests:
 	/*

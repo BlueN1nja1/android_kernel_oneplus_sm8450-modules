@@ -2258,7 +2258,6 @@ static int __qseecom_process_incomplete_cmd(struct qseecom_dev_handle *data,
 	struct qseecom_client_listener_data_64bit_irsp send_data_rsp_64bit
 									= {0};
 	struct qseecom_registered_listener_list *ptr_svc = NULL;
-	sigset_t new_sigset;
 	uint32_t status;
 	void *cmd_buf = NULL;
 	size_t cmd_len;
@@ -2322,30 +2321,36 @@ static int __qseecom_process_incomplete_cmd(struct qseecom_dev_handle *data,
 
 		pr_debug("waking up rcv_req_wq and waiting for send_resp_wq\n");
 
-		/* initialize the new signal mask with all signals*/
-		sigfillset(&new_sigset);
-		/* block all signals */
 		mutex_unlock(&listener_access_lock);
-		do {
+		while (1) {
+			int wait_ret;
 			/*
 			 * When reentrancy is not supported, check global
 			 * send_resp_flag; otherwise, check this listener's
 			 * send_resp_flag.
 			 */
-			if (!qseecom.qsee_reentrancy_support &&
-				!wait_event_interruptible(qseecom.send_resp_wq,
-				__qseecom_listener_has_sent_rsp(
-						data, ptr_svc))) {
-				break;
-			}
+			if (!qseecom.qsee_reentrancy_support)
+				wait_ret = wait_event_freezable(qseecom.send_resp_wq,
+												__qseecom_listener_has_sent_rsp(
+													data, ptr_svc));
+				else
+					wait_ret = wait_event_freezable(qseecom.send_resp_wq,
+													__qseecom_reentrancy_listener_has_sent_rsp(
+														data, ptr_svc));
+					if (!wait_ret)
+						break;
 
-			if (qseecom.qsee_reentrancy_support &&
-				!wait_event_interruptible(qseecom.send_resp_wq,
-				__qseecom_reentrancy_listener_has_sent_rsp(
-						data, ptr_svc))) {
+			/* Non-freezer signal pending: sleep briefly instead of spinning CPU */
+			wait_event_timeout(qseecom.send_resp_wq,
+							   qseecom.qsee_reentrancy_support ?
+							   __qseecom_reentrancy_listener_has_sent_rsp(data, ptr_svc) :
+							   __qseecom_listener_has_sent_rsp(data, ptr_svc),
+							   msecs_to_jiffies(50));
+			if (qseecom.qsee_reentrancy_support ?
+				__qseecom_reentrancy_listener_has_sent_rsp(data, ptr_svc) :
+				__qseecom_listener_has_sent_rsp(data, ptr_svc))
 				break;
-			}
-		} while (1);
+		}
 		mutex_lock(&listener_access_lock);
 		/* restore signal mask */
 		if (data->abort || ptr_svc->abort) {
@@ -2411,6 +2416,7 @@ err_resp:
 					cmd_buf, cmd_len, resp, sizeof(*resp));
 			ptr_svc->listener_in_use = false;
 			__qseecom_clean_listener_sglistinfo(ptr_svc);
+			wake_up_all(&ptr_svc->listener_block_app_wq);
 
 			if (ret) {
 				pr_err("scm_call() failed with err: %d (app_id = %d)\n",
@@ -2435,15 +2441,19 @@ err_resp:
 			pr_err("fail:resp res= %d,app_id = %d,lstr = %d\n",
 				resp->result, data->client.app_id, lstnr);
 			ret = -EINVAL;
-		}
-exit:
-		mutex_unlock(&listener_access_lock);
-		if ((lstnr == RPMB_SERVICE) || (lstnr == SSD_SERVICE))
-			__qseecom_disable_clk(CLK_QSEE);
+			}
+			exit:
+			if (ptr_svc && ptr_svc->listener_in_use) {
+				ptr_svc->listener_in_use = false;
+				wake_up_all(&ptr_svc->listener_block_app_wq);
+			}
+			mutex_unlock(&listener_access_lock);
+			if ((lstnr == RPMB_SERVICE) || (lstnr == SSD_SERVICE))
+				__qseecom_disable_clk(CLK_QSEE);
 
 	}
 	qseecom.app_block_ref_cnt--;
-	wake_up_interruptible_all(&qseecom.app_block_wq);
+	wake_up_all(&qseecom.app_block_wq);
 	if (rc)
 		return rc;
 
@@ -2460,7 +2470,6 @@ static int __qseecom_process_reentrancy_blocked_on_listener(
 	struct qseecom_continue_blocked_request_ireq ireq;
 	struct qseecom_command_scm_resp continue_resp;
 	unsigned int session_id;
-	sigset_t new_sigset;
 	unsigned long flags;
 	bool found_app = false;
 	struct qseecom_registered_app_list dummy_app_entry = { {NULL} };
@@ -2519,20 +2528,27 @@ static int __qseecom_process_reentrancy_blocked_on_listener(
 			session_id, data->client.app_id);
 
 		/* sleep until listener is available */
-		sigfillset(&new_sigset);
 		do {
+			int wait_ret;
 			qseecom.app_block_ref_cnt++;
 			ptr_app->app_blocked = true;
 			mutex_unlock(&listener_access_lock);
 			mutex_unlock(&app_access_lock);
-			wait_event_interruptible(
+			wait_ret = wait_event_freezable_timeout(
 				list_ptr->listener_block_app_wq,
-				!list_ptr->listener_in_use);
+				!list_ptr->listener_in_use,
+				msecs_to_jiffies(5000));
 			mutex_lock(&app_access_lock);
 			mutex_lock(&listener_access_lock);
 			ptr_app->app_blocked = false;
 			qseecom.app_block_ref_cnt--;
-		}  while (list_ptr->listener_in_use);
+			wake_up_all(&qseecom.app_block_wq);
+			if (wait_ret <= 0) {
+				if (wait_ret == 0)
+					list_ptr->listener_in_use = false;
+				break;
+			}
+		} while (list_ptr->listener_in_use);
 		ptr_app->blocked_on_listener_id = 0;
 		pr_warn("Lsntr %d is available, unblock session(%d) app(%d)\n",
 			resp->data, session_id, data->client.app_id);
@@ -2570,6 +2586,11 @@ static int __qseecom_process_reentrancy_blocked_on_listener(
 		resp->resp_type = continue_resp.resp_type;
 		resp->data = continue_resp.data;
 		pr_err("unblock resp = %d\n", resp->result);
+		if (resp->result == QSEOS_RESULT_BLOCKED_ON_LISTENER) {
+			mutex_unlock(&app_access_lock);
+			usleep_range(2000, 5000);
+			mutex_lock(&app_access_lock);
+		}
 	} while (resp->result == QSEOS_RESULT_BLOCKED_ON_LISTENER);
 
 	if (resp->result != QSEOS_RESULT_INCOMPLETE) {
@@ -2591,7 +2612,6 @@ static int __qseecom_reentrancy_process_incomplete_cmd(
 	struct qseecom_client_listener_data_64bit_irsp send_data_rsp_64bit
 									= {0};
 	struct qseecom_registered_listener_list *ptr_svc = NULL;
-	sigset_t new_sigset;
 	uint32_t status;
 	void *cmd_buf = NULL;
 	size_t cmd_len;
@@ -2655,20 +2675,21 @@ static int __qseecom_reentrancy_process_incomplete_cmd(
 
 		pr_debug("waking up rcv_req_wq and waiting for send_resp_wq\n");
 
-		/* initialize the new signal mask with all signals*/
-		sigfillset(&new_sigset);
-
-		/* block all signals */
 		/* unlock mutex btw waking listener and sleep-wait */
 		mutex_unlock(&listener_access_lock);
 		mutex_unlock(&app_access_lock);
-		do {
-			if (!wait_event_interruptible(qseecom.send_resp_wq,
+		while (1) {
+			if (!wait_event_freezable(qseecom.send_resp_wq,
 				__qseecom_reentrancy_listener_has_sent_rsp(
-						data, ptr_svc))) {
+					data, ptr_svc))) {
 				break;
-			}
-		} while (1);
+					}
+					wait_event_timeout(qseecom.send_resp_wq,
+									   __qseecom_reentrancy_listener_has_sent_rsp(data, ptr_svc),
+									   msecs_to_jiffies(50));
+					if (__qseecom_reentrancy_listener_has_sent_rsp(data, ptr_svc))
+						break;
+		}
 		/* lock mutex again after resp sent */
 		mutex_lock(&app_access_lock);
 		mutex_lock(&listener_access_lock);
@@ -2736,7 +2757,7 @@ err_resp:
 					cmd_buf, cmd_len, resp, sizeof(*resp));
 			ptr_svc->listener_in_use = false;
 			__qseecom_clean_listener_sglistinfo(ptr_svc);
-			wake_up_interruptible(&ptr_svc->listener_block_app_wq);
+			wake_up_all(&ptr_svc->listener_block_app_wq);
 
 			if (ret) {
 				pr_err("scm_call() failed with err: %d (app_id = %d)\n",
@@ -2790,10 +2811,13 @@ err_resp:
 			goto exit;
 		}
 exit:
+		if (ptr_svc && ptr_svc->listener_in_use) {
+			ptr_svc->listener_in_use = false;
+			wake_up_all(&ptr_svc->listener_block_app_wq);
+		}
 		mutex_unlock(&listener_access_lock);
 		if (lstnr == RPMB_SERVICE)
 			__qseecom_disable_clk(CLK_QSEE);
-
 	}
 	if (rc)
 		return rc;
@@ -2814,12 +2838,17 @@ static void __qseecom_reentrancy_check_if_no_app_blocked(uint32_t smc_id)
 		IS_OWNER_TRUSTED_OS(TZ_SYSCALL_OWNER_ID(smc_id))) {
 		/* thread sleep until this app unblocked */
 		while (qseecom.app_block_ref_cnt > 0) {
+			int wait_ret;
 			mutex_unlock(&app_access_lock);
-			wait_event_interruptible(qseecom.app_block_wq,
-				(!qseecom.app_block_ref_cnt));
+			wait_ret = wait_event_freezable_timeout(
+				qseecom.app_block_wq,
+				(!qseecom.app_block_ref_cnt),
+													msecs_to_jiffies(5000));
 			mutex_lock(&app_access_lock);
+			if (wait_ret <= 0)
+				break;
 		}
-	}
+		}
 }
 
 /*
@@ -2828,17 +2857,22 @@ static void __qseecom_reentrancy_check_if_no_app_blocked(uint32_t smc_id)
  * to wait.
  */
 static void __qseecom_reentrancy_check_if_this_app_blocked(
-			struct qseecom_registered_app_list *ptr_app)
+	struct qseecom_registered_app_list *ptr_app)
 {
 	if (qseecom.qsee_reentrancy_support) {
 		ptr_app->check_block++;
 		while (ptr_app->app_blocked || qseecom.app_block_ref_cnt > 1) {
+			int wait_ret;
 			/* thread sleep until this app unblocked */
 			mutex_unlock(&app_access_lock);
-			wait_event_interruptible(qseecom.app_block_wq,
+			wait_ret = wait_event_freezable_timeout(
+				qseecom.app_block_wq,
 				(!ptr_app->app_blocked &&
-				qseecom.app_block_ref_cnt <= 1));
+				qseecom.app_block_ref_cnt <= 1),
+				msecs_to_jiffies(5000));
 			mutex_lock(&app_access_lock);
+			if (wait_ret <= 0)
+				break;
 		}
 		ptr_app->check_block--;
 	}

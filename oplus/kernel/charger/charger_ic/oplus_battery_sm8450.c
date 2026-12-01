@@ -2762,6 +2762,32 @@ static int usb_psy_get_prop(struct power_supply *psy,
 		return rc;
 
 	pval->intval = pst->prop[prop_id];
+	if (prop == POWER_SUPPLY_PROP_USB_TYPE) {
+		switch (pval->intval) {
+			case POWER_SUPPLY_USB_TYPE_UNKNOWN:
+			case POWER_SUPPLY_USB_TYPE_SDP:
+			case POWER_SUPPLY_USB_TYPE_DCP:
+			case POWER_SUPPLY_USB_TYPE_CDP:
+			case POWER_SUPPLY_USB_TYPE_ACA:
+			case POWER_SUPPLY_USB_TYPE_C:
+			case POWER_SUPPLY_USB_TYPE_PD:
+			case POWER_SUPPLY_USB_TYPE_PD_DRP:
+			case POWER_SUPPLY_USB_TYPE_PD_PPS:
+			case POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID:
+				break;
+			case POWER_SUPPLY_USB_TYPE_PD_SDP:
+				pval->intval = POWER_SUPPLY_USB_TYPE_SDP;
+				break;
+			case QTI_POWER_SUPPLY_USB_TYPE_HVDCP:
+			case QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3:
+			case QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3P5:
+				pval->intval = POWER_SUPPLY_USB_TYPE_DCP;
+				break;
+			default:
+				pval->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+				break;
+		}
+	}
 	if (prop == POWER_SUPPLY_PROP_TEMP)
 		pval->intval = DIV_ROUND_CLOSEST((int)pval->intval, 10);
 
@@ -3162,13 +3188,13 @@ static int battery_psy_get_prop(struct power_supply *psy,
 		pval->intval = chip->batt_volt * 1000;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		pval->intval = chip->limits.temp_normal_vfloat_mv;
-		break;
+        pval->intval = chip->limits.temp_normal_vfloat_mv * 1000;
+        break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		if (chip->voocphy_support == ADSP_VOOCPHY || chip->read_by_reg == 1) {
-			pval->intval = oplus_gauge_get_batt_current();
+			pval->intval = -oplus_gauge_get_batt_current() * 1000;
 		} else {
-			pval->intval = oplus_gauge_get_prev_batt_current();
+			pval->intval = -oplus_gauge_get_prev_batt_current() * 1000;
 		}
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
@@ -3197,11 +3223,14 @@ static int battery_psy_get_prop(struct power_supply *psy,
 		pval->intval = chip->batt_rm * 1000;
 		break;
 	case POWER_SUPPLY_PROP_CYCLE_COUNT:
-		pval->intval = chip->charger_cycle;
-		break;
+        pval->intval = chip->batt_cc;
+        break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
-	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		pval->intval = chip->batt_capacity_mah * 1000;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+		pval->intval = (chip->batt_fcc > 0) ? (chip->batt_fcc * 1000)
+		: (chip->batt_capacity_mah * 1000);
 		break;
 	case POWER_SUPPLY_PROP_MODEL_NAME:
 		pval->strval = pst->model;
