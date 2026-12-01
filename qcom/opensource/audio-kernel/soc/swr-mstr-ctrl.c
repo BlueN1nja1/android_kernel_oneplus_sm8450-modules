@@ -915,6 +915,34 @@ static int swrm_pcm_port_config(struct swr_mstr_ctrl *swrm, u8 port_num,
 		swr_master_write(swrm, SWRM_DP_FLOW_CTRL_M_VALID_SAMPLE(port_num), 0x1);
 		swr_master_write(swrm, SWRM_DP_FLOW_CTRL_N_REPEAT_PERIOD(port_num), 0x1);
 	}
+
+	if (swrm->version < SWRM_VERSION_2_0) {
+		u32 feat_val = (swrm->version >= SWRM_VERSION_1_7) ?
+				SWRM_COMP_FEATURE_CFG_DEFAULT_VAL_V1P7 :
+				SWRM_COMP_FEATURE_CFG_DEFAULT_VAL;
+		bool keep_pcm_en = enable;
+
+				if (!enable) {
+					int i;
+
+				for (i = 0; i < SWR_MSTR_PORT_LEN; i++) {
+					if (i == (port_num - 1))
+						continue;
+					if (swrm->mport_cfg[i].port_en &&
+						swrm->mport_cfg[i].req_ch &&
+						swrm->mport_cfg[i].stream_type != SWR_PDM) {
+							keep_pcm_en = true;
+							break;
+						}
+					}
+				}
+
+				if (keep_pcm_en)
+					feat_val |= SWRM_COMP_FEATURE_CFG_PCM_EN_MASK;
+
+					swr_master_write(swrm, SWRM_COMP_FEATURE_CFG, feat_val);
+				}
+
 	return 0;
 }
 

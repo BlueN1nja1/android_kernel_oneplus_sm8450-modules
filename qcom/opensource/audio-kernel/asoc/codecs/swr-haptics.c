@@ -393,6 +393,7 @@ static int hap_enable_swr_dac_port(struct snd_soc_dapm_widget *w,
 		swr_connect_port(swr_hap->swr_slave, port_id, num_port,
 				ch_mask, ch_rate, num_ch, port_type);
 		break;
+
 	case SND_SOC_DAPM_POST_PMU:
 		rc = swr_hap_enable_hpwr_vreg(swr_hap);
 		if (rc < 0) {
@@ -402,6 +403,9 @@ static int hap_enable_swr_dac_port(struct snd_soc_dapm_widget *w,
 			return rc;
 		}
 
+		swr_slvdev_datapath_control(swr_hap->swr_slave,
+			swr_hap->swr_slave->dev_num, true);
+
 		mutex_lock(&swr_hap->play_lock);
 		/* trigger SWR play */
 		val = SWR_PLAY_BIT | SWR_PLAY_SRC_VAL_SWR;
@@ -409,6 +413,8 @@ static int hap_enable_swr_dac_port(struct snd_soc_dapm_widget *w,
 		if (rc) {
 			dev_err_ratelimited(swr_hap->dev, "%s: Enable SWR_PLAY failed, rc=%d\n",
 						__func__, rc);
+			swr_slvdev_datapath_control(swr_hap->swr_slave,
+			swr_hap->swr_slave->dev_num, false);
 			swr_hap_disable_hpwr_vreg(swr_hap);
 			swr_device_wakeup_unvote(swr_hap->swr_slave);
 			mutex_unlock(&swr_hap->play_lock);
@@ -417,30 +423,25 @@ static int hap_enable_swr_dac_port(struct snd_soc_dapm_widget *w,
 
 		swr_hap->in_play = true;
 		mutex_unlock(&swr_hap->play_lock);
-		swr_slvdev_datapath_control(swr_hap->swr_slave,
-				swr_hap->swr_slave->dev_num, true);
 
 		if (swr_hap->visense_enable) {
 			rc = regmap_write(swr_hap->regmap, SWR_VISENSE_AFE_GAIN_REG,
-								VISENSE_AFE_GAIN_VALUE);
+							VISENSE_AFE_GAIN_VALUE);
 			if (rc) {
 				dev_err(swr_hap->dev, "%s: 0x%x reg write failed, rc = %d\n",
 						__func__, SWR_VISENSE_AFE_GAIN_REG, rc);
 				rc = 0;
 			}
 		}
-		swr_device_wakeup_unvote(swr_hap->swr_slave);
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
-		swr_device_wakeup_vote(swr_hap->swr_slave);
 		/* stop SWR play */
 		mutex_lock(&swr_hap->play_lock);
-		val = SWR_PLAY_SRC_VAL_SWR;
+		val = 0;
 		rc = regmap_write(swr_hap->regmap, SWR_PLAY_REG, val);
 		if (rc) {
-			dev_err_ratelimited(swr_hap->dev, "%s: Enable SWR_PLAY failed, rc=%d\n",
-					__func__, rc);
-			swr_device_wakeup_unvote(swr_hap->swr_slave);
+			dev_err_ratelimited(swr_hap->dev, "%s: Disable SWR_PLAY failed, rc=%d\n",
+								__func__, rc);
 			mutex_unlock(&swr_hap->play_lock);
 			return rc;
 		}
@@ -451,10 +452,10 @@ static int hap_enable_swr_dac_port(struct snd_soc_dapm_widget *w,
 		if (rc < 0) {
 			dev_err_ratelimited(swr_hap->dev, "%s: Disable hpwr_vreg failed, rc=%d\n",
 					__func__, rc);
-			swr_device_wakeup_unvote(swr_hap->swr_slave);
 			return rc;
 		}
 		break;
+
 	case SND_SOC_DAPM_POST_PMD:
 		swr_disconnect_port(swr_hap->swr_slave, port_id, num_port,
 				ch_mask, port_type);
